@@ -61,6 +61,12 @@ jobs:
             # Ensure the web-proxy network exists
             docker network create web-proxy 2>/dev/null || true
 
+            # Connect the bgpensionfunds Caddy container to web-proxy if not already
+            CADDY_CONTAINER=$(docker ps --format '{{.Names}}' | grep -i caddy | head -1)
+            if [ -n "$CADDY_CONTAINER" ]; then
+              docker network connect web-proxy "$CADDY_CONTAINER" 2>/dev/null || true
+            fi
+
             # Build and deploy
             docker compose build
             docker compose up -d --remove-orphans
@@ -82,7 +88,7 @@ jobs:
           username: ${{ secrets.SSH_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           script: |
-            CADDYFILE="/root/n8n-server/Caddyfile"
+            CADDYFILE="/opt/bgpensionfunds/deploy/Caddyfile"
 
             if [ ! -f "$CADDYFILE" ]; then
               echo "Warning: Caddyfile not found at $CADDYFILE"
@@ -94,20 +100,25 @@ jobs:
               cat >> "$CADDYFILE" <<'EOF'
 
             docs.nikivs.com {
-                tls /etc/caddy/certs/origin.pem /etc/caddy/certs/private.key
+                encode zstd gzip
                 reverse_proxy docs-client:80
             }
 
             docsapi.nikivs.com {
-                tls /etc/caddy/certs/origin.pem /etc/caddy/certs/private.key
+                encode zstd gzip
                 reverse_proxy docs-server:3001
             }
             EOF
 
-              # Reload Caddy
-              docker exec caddy caddy reload --config /etc/caddy/Caddyfile 2>/dev/null && \
-                echo "Caddy reloaded with docs routes" || \
-                echo "Warning: Could not reload Caddy. Restart it manually."
+              # Reload Caddy - find the caddy container name
+              CADDY_CONTAINER=$(docker ps --format '{{.Names}}' | grep -i caddy | head -1)
+              if [ -n "$CADDY_CONTAINER" ]; then
+                docker exec "$CADDY_CONTAINER" caddy reload --config /etc/caddy/Caddyfile 2>/dev/null && \
+                  echo "Caddy reloaded with docs routes" || \
+                  echo "Warning: Could not reload Caddy. Restart it manually."
+              else
+                echo "Warning: No Caddy container found. Restart Caddy manually."
+              fi
             else
               echo "Caddy already configured for docs.nikivs.com"
             fi
