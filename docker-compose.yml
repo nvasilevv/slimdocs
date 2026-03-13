@@ -1,0 +1,50 @@
+version: '3.8'
+
+services:
+  docs-postgres:
+    image: postgres:16-alpine
+    container_name: docs-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-docs_clone}
+    volumes:
+      - docs_postgres_data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  docs-server:
+    build:
+      context: ./server
+    container_name: docs-server
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@docs-postgres:5432/${POSTGRES_DB:-docs_clone}?schema=public
+      JWT_SECRET: ${JWT_SECRET}
+      PORT: 3001
+      CORS_ORIGIN: https://docs.nikivs.com
+    volumes:
+      - docs_uploads:/app/uploads
+    depends_on:
+      - docs-postgres
+    networks:
+      - default
+      - web-proxy
+    restart: unless-stopped
+
+  docs-client:
+    build:
+      context: ./client
+      args:
+        VITE_API_URL: https://docsapi.nikivs.com/api
+    container_name: docs-client
+    networks:
+      - default
+      - web-proxy
+    restart: unless-stopped
+
+volumes:
+  docs_postgres_data:
+  docs_uploads:
+
+networks:
+  web-proxy:
+    external: true

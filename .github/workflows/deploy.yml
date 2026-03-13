@@ -1,0 +1,113 @@
+name: Deploy Docs Clone to Hetzner
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Create Deployment Directory
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SERVER_IP }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script: |
+            mkdir -p /root/docs-clone
+
+      - name: Copy Files to Server
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SERVER_IP }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          source: "client,server,docker-compose.yml"
+          target: "/root/docs-clone/"
+
+      - name: Write .env and Deploy
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          POSTGRES_USER: ${{ secrets.DOCS_POSTGRES_USER }}
+          POSTGRES_PASSWORD: ${{ secrets.DOCS_POSTGRES_PASSWORD }}
+          POSTGRES_DB: ${{ secrets.DOCS_POSTGRES_DB }}
+          JWT_SECRET: ${{ secrets.DOCS_JWT_SECRET }}
+        with:
+          host: ${{ secrets.SERVER_IP }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          envs: POSTGRES_USER,POSTGRES_PASSWORD,POSTGRES_DB,JWT_SECRET
+          script: |
+            cd /root/docs-clone
+
+            # Write .env
+            cat > .env <<EOF
+            POSTGRES_USER=${POSTGRES_USER}
+            POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+            POSTGRES_DB=${POSTGRES_DB}
+            JWT_SECRET=${JWT_SECRET}
+            EOF
+            chmod 600 .env
+
+            # Ensure the web-proxy network exists
+            docker network create web-proxy 2>/dev/null || true
+
+            # Build and deploy
+            docker compose build
+            docker compose up -d --remove-orphans
+
+            # Wait for health check
+            echo "Waiting for server..."
+            for i in $(seq 1 30); do
+              if docker exec docs-server wget -qO- http://localhost:3001/api/health 2>/dev/null | grep -q ok; then
+                echo "Server is healthy!"
+                break
+              fi
+              sleep 2
+            done
+
+      - name: Update Caddy Config
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SERVER_IP }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script: |
+            CADDYFILE="/root/n8n-server/Caddyfile"
+
+            if [ ! -f "$CADDYFILE" ]; then
+              echo "Warning: Caddyfile not found at $CADDYFILE"
+              exit 0
+            fi
+
+            # Add docs entries if not already present
+            if ! grep -q "docs.nikivs.com" "$CADDYFILE"; then
+              cat >> "$CADDYFILE" <<'EOF'
+
+            docs.nikivs.com {
+                tls /etc/caddy/certs/origin.pem /etc/caddy/certs/private.key
+                reverse_proxy docs-client:80
+            }
+
+            docsapi.nikivs.com {
+                tls /etc/caddy/certs/origin.pem /etc/caddy/certs/private.key
+                reverse_proxy docs-server:3001
+            }
+            EOF
+
+              # Reload Caddy
+              docker exec caddy caddy reload --config /etc/caddy/Caddyfile 2>/dev/null && \
+                echo "Caddy reloaded with docs routes" || \
+                echo "Warning: Could not reload Caddy. Restart it manually."
+            else
+              echo "Caddy already configured for docs.nikivs.com"
+            fi
